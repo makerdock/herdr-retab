@@ -1,0 +1,48 @@
+id = "makerdock.herdr-retab"
+name = "Tab Auto-Rename"
+version = "0.2.0"
+min_herdr_version = "0.9.0"
+description = "Names each tab '<status emoji> <task>' (🔄 Refer Page, 🟣 Billing Fix) from its primary pane and keeps it current as agents work and PRs open and merge."
+platforms = ["macos", "linux"]
+
+# First run: if no SubQ API key is set, open the key prompt once.
+# (Herdr has no install-time prompt, so startup does it.)
+[[startup]]
+command = ["./herdr-retab", "--startup"]
+
+# Tab-level updates. Herdr has no tab status event, so pane events are mapped to
+# their tab. The hook flips the status emoji at once, then asks the decision
+# model (SubQ Snap by default) whether the task name should change.
+# tab.renamed is deliberately not hooked: our own renames would loop.
+[[events]]
+on = "pane.agent_status_changed"
+command = ["./herdr-retab", "--hook"]
+
+[[events]]
+on = "pane.agent_detected"
+command = ["./herdr-retab", "--hook"]
+
+[[events]]
+on = "pane.exited"
+command = ["./herdr-retab", "--hook"]
+
+[[events]]
+on = "tab.created"
+command = ["./herdr-retab", "--hook"]
+
+[[actions]]
+id = "rename-tab"
+title = "Retab: rename this tab"
+command = ["./herdr-retab", "--hook"]
+
+[[actions]]
+id = "rename-all"
+title = "Retab: rename every tab in this workspace"
+command = ["./herdr-retab"]
+
+# Hidden-input prompt for the SubQ key; saved to the plugin's config dir .env.
+[[panes]]
+id = "set-key"
+title = "Retab: set SubQ API key"
+placement = "overlay"
+command = ["./herdr-retab", "--set-key"]

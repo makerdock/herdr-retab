@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""herdr-retab — rename every tab in the current herdr workspace from what its
+primary pane is actually doing.
+
+For each tab it picks the primary pane (the agent pane if there is one, else
+the top-left pane), reads its terminal title and recent output, sends all tabs
+to a small decision model in one batch, and renames the tabs with the labels
+the model returns.
+
+Every label follows one template:  "<status> <task>"   e.g. "✅ Refer Page"
+(--style words gives "done: Refer Page" instead)
+  status  comes straight from herdr, no model involved:
+            working | blocked | done | idle   an agent's lifecycle state
+            pr-open 🟢 | pr-merged 🟣         the tab's PR (newest PR link in the
+                                               output, else the branch's PR); beats
+                                               idle/done/shell, not working/blocked
+            running                            a plain shell running a command
+            shell                              a plain shell at its prompt
+            unknown                            an agent herdr can't classify
+  task    is what the session is about. The model sees the tab's old task and
+          status next to the latest output, and keeps the old task unless the
+          work has clearly moved on, so names stay stable across runs.
+
+Usage:
+  herdr-retab                 # rename tabs in the current workspace
+  herdr-retab --dry-run       # show proposed names, change nothing
+  herdr-retab -w w1           # target another workspace
+  herdr-retab w1:t4         # only this tab (several ids allowed)
+  herdr-retab --status-only   # refresh only the status prefix, no model call
+  herdr-retab --all           # every workspace
+  herdr-retab --force         # also rename tabs named by hand or other tools
+  herdr-retab --hook          # herdr plugin hook: update the event's tab
+  herdr-retab --model snap    # SubQ Snap decision model (default; needs SUBQ_API_KEY)
+  herdr-retab --model codex   # ChatGPT plan via Codex CLI (fallback when no key)
+  herdr-retab --model haiku   # Claude plan via claude -p
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import shutil
+import tempfile
+import time
+
+# Plugin hooks get HERDR_BIN_PATH; their PATH may not include Homebrew.
+HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# Spinner/status glyphs agents put at the start of terminal titles.
+TITLE_PREFIX_RE = re.compile(r"^[^\w/]+\s*")
+
+
+def herdr(*args):
+    """Run a herdr CLI command and return its parsed JSON result."""
+    proc = subprocess.run([HERDR, *args], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"herdr {' '.join(args)} failed: {proc.stderr.strip()}")
+    return json.loads(proc.stdout)["result"]
+
+
+def herdr_text(*args):
+    proc = subprocess.run([HERDR, *args], capture_output=True, text=True)
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+def primary_pane(tab_id, panes):
+    """Agent pane first (top-left among them), else the top-left pane."""
+    if not panes:
+        return None
+    if len(panes) == 1:
+        return panes[0]
+    try:
+        layout = herdr("pane", "layout", "--pane", panes[0]["pane_id"])["layout"]
+        pos = {p["pane_id"]: (p["rect"]["y"], p["rect"]["x"]) for p in layout["panes"]}
+    except Exception:
+        pos = {}
+    ordered = sorted(panes, key=lambda p: pos.get(p["pane_id"], (9999, 9999)))
+    agents = [p for p in ordered if p.get("agent")]
+    return (agents or ordered)[0]
+
+
+def pane_snapshot(pane, lines):
+    raw = herdr_text("pane", "read", pane["pane_id"], "--source", "recent-unwrapped",
+                     "--lines", str(lines))
+    text = ANSI_RE.sub("", raw)
+    # Drop blank lines and box-drawing-only chrome to save tokens.
+    kept = [l.rstrip() for l in text.splitlines()
+            if l.strip() and not re.fullmatch(r"[\s─━│┃╭╮╰╯┌┐└┘═\-_=>]+", l)]
+    return "\n".join(kept[-lines:])
+
+
+def build_prompt(items, max_len):
+    blocks = []
+    for it in items:
+        blocks.append(
+            f"### TAB {it['tab_id']}\n"
+            f"previous task name: {it['old_task'] or '(none yet)'}\n"
+            f"previous status: {it['old_status'] or '(none)'}\n"
+            f"current status: {it['status']}\n"
+            f"agent: {it['agent'] or 'none (plain shell)'}\n"
+            f"terminal title: {it['title']}\n"
+            + (f"foreground command: {it['command']}\n" if it.get("command") else "")
+            + f"cwd: {it['cwd']}\n"
+            f"latest output (most recent response last):\n{it['snapshot']}\n"
+        )
+    return (
+        "You keep terminal tab names up to date. Each tab is one work session; its "
+        "primary pane is usually a coding agent. A tab is shown as a status marker then the task. "
+        "The status is set by the program, so give ONLY the task part: what the session "
+        f"is working on, 1-2 words, at most {max_len} characters, Title Case, no quotes, "
+        "no emoji, no status words, no trailing punctuation (e.g. 'Resume PDF', "
+        "'OpenRouter Chat', 'Refer Page').\n\n"
+        "Stay consistent with history: each tab lists its previous task name and "
+        "status. Read the latest response and decide whether it is still the same "
+        "work. If it is, return the previous task name exactly as it was, even if you "
+        "would phrase it differently; only refine it when the old name is clearly "
+        "vague or wrong. If the session has moved on to different work, return a new "
+        "name. The terminal title is a strong hint when it is descriptive; ignore "
+        "generic titles like a shell prompt or path. For a plain shell, name it after "
+        "the command being run, or the folder. Task names in one workspace should be "
+        "distinct.\n\n"
+        "Reply with ONLY a JSON object mapping tab id to task name, nothing else.\n\n"
+        + "\n".join(blocks)
+    )
+
+
+def ask_ollama(prompt, model):
+    """Local model via Ollama's HTTP API, forced to JSON output."""
+    import urllib.request
+    host = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+    if not host.startswith("http"):
+        host = "http://" + host
+    body = json.dumps({"model": model, "prompt": prompt, "format": "json",
+                       "stream": False, "think": False,
+                       "options": {"temperature": 0.2}}).encode()
+    req = urllib.request.Request(f"{host}/api/generate", data=body,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return json.loads(json.loads(resp.read())["response"])
+
+
+def ask_codex(prompt, model):
+    """OpenAI model via `codex exec`, billed to the ChatGPT plan Codex is logged into."""
+    with tempfile.TemporaryDirectory() as cwd:
+        out_file = os.path.join(cwd, "answer.txt")
+        cmd = ["codex", "exec", "--skip-git-repo-check", "--ephemeral",
+               "-s", "read-only", "-o", out_file]
+        if model:
+            cmd += ["-m", model]
+        proc = subprocess.run(cmd + ["-"], input=prompt, capture_output=True,
+                              text=True, cwd=cwd, timeout=300)
+        if proc.returncode != 0:
+            raise RuntimeError(f"codex failed: {proc.stderr.strip()[-800:]}")
+        with open(out_file) as f:
+            out = f.read()
+    match = re.search(r"\{.*\}", out, re.S)
+    if not match:
+        raise RuntimeError(f"codex returned no JSON:\n{out}")
+    return json.loads(match.group(0))
+
+
+STATUSES = ("working", "blocked", "pr-merged", "pr-open", "done", "idle", "running",
+            "shell", "unknown")
+# Single-codepoint emoji only: ones needing a U+FE0F variation selector
+# (like ⚙️ or ▶️) render at inconsistent widths in terminal tab bars.
+EMOJI = {"working": "🔄", "blocked": "🛑", "done": "✅", "idle": "💤",
+         "running": "🏃", "shell": "🐚", "unknown": "❓",
+         "pr-open": "🟢", "pr-merged": "🟣"}   # GitHub's open/merged colours
+# A PR outranks these quiet states; live activity (working, blocked, running)
+# still shows first.
+PR_OVERRIDES = {"idle", "done", "shell", "unknown"}
+# Reads every style this tool has written: "✅ X", "done: X", "done · X".
+SEP_RE = re.compile(r"^(?:(" + "|".join(STATUSES) + r")(?:: | · )|(["
+                    + "".join(EMOJI.values()) + r"]) )")
+
+
+def status_of(match):
+    if not match:
+        return ""
+    if match.group(1):
+        return match.group(1)
+    return {v: k for k, v in EMOJI.items()}[match.group(2)]
+
+
+GH = shutil.which("gh") or "/opt/homebrew/bin/gh"
+PR_URL_RE = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)")
+PR_CACHE_TTL = 120  # seconds an OPEN result is trusted; MERGED is final
+
+
+def _pr_cache():
+    return os.path.join(state_dir(), "pr-cache.json")
+
+
+def _gh_pr(key, cmd, cwd=None):
+    """PR state ('OPEN', 'MERGED', 'CLOSED' or '') for a gh command, cached."""
+    path = _pr_cache()
+    try:
+        with open(path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(key)
+    if hit and (hit["state"] == "MERGED" or time.time() - hit["at"] < PR_CACHE_TTL):
+        return hit["state"]
+    try:
+        out = subprocess.run([GH, *cmd, "--json", "state", "-q", ".state"], cwd=cwd,
+                             capture_output=True, text=True, timeout=8)
+        state = out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return hit["state"] if hit else ""
+    # Re-read before writing: other tabs' hooks share this file.
+    try:
+        with open(path) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    cache[key] = {"state": state, "at": time.time()}
+    tmp = f"{path}.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(cache, f)
+    os.replace(tmp, path)
+    return state
+
+
+def pr_status(cwd, snapshot):
+    """'pr-open' / 'pr-merged' for the tab's PR, else ''.
+
+    The newest PR link in the pane's output wins (an orchestrator in the main
+    checkout raises PRs from worktrees); otherwise the PR for the pane's branch.
+    """
+    urls = PR_URL_RE.findall(snapshot or "")
+    if urls:
+        repo, num = urls[-1]
+        state = _gh_pr(f"{repo}#{num}", ["pr", "view", num, "-R", repo])
+    else:
+        try:
+            branch = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+                                    capture_output=True, text=True, timeout=2).stdout.strip()
+        except Exception:
+            branch = ""
+        if branch in ("", "HEAD", "main", "master", "develop"):
+            return ""
+        state = _gh_pr(f"{cwd}@{branch}", ["pr", "view", branch], cwd=cwd)
+    return {"OPEN": "pr-open", "MERGED": "pr-merged"}.get(state, "")
+
+
+def render(status, task, style):
+    return f"{EMOJI[status]} {task}" if style == "emoji" else f"{status}: {task}"
+SHELLS = {"zsh", "bash", "fish", "sh", "nu", "dash", "ksh", "tcsh"}
+
+
+def split_label(label):
+    """'working · Refer Page' -> ('working', 'Refer Page'). Bare herdr numbers
+    like '4' count as no task yet."""
+    label = SEP_RE.sub("", label).strip()
+    # Drop any other leading emoji or symbols (e.g. a hand-set "🔑 SubQ Key").
+    label = re.sub(r"^[^\w(]+", "", label).strip()
+    return "" if re.fullmatch(r"\d+", label) else label
+
+
+def pane_status(pane):
+    """Status prefix for a pane, from herdr's own lifecycle state."""
+    if pane.get("agent"):
+        st = pane.get("agent_status") or "unknown"
+        return st if st in STATUSES else "unknown"
+    try:
+        info = herdr("pane", "process-info", "--pane", pane["pane_id"])["process_info"]
+        procs = info.get("foreground_processes") or []
+        names = {p.get("name", "").lstrip("-") for p in procs}
+        if procs and not names <= SHELLS:
+            return "running"
+    except Exception:
+        pass
+    return "shell"
+
+
+def foreground_command(pane):
+    try:
+        info = herdr("pane", "process-info", "--pane", pane["pane_id"])["process_info"]
+        procs = [p for p in info.get("foreground_processes") or []
+                 if p.get("name", "").lstrip("-") not in SHELLS]
+        return procs[0].get("cmdline", "")[:120] if procs else ""
+    except Exception:
+        return ""
+
+
+FILLER = {"a", "an", "the", "for", "of", "in", "into", "on", "to", "and", "with", "via", "&"}
+
+
+def git_branch(cwd):
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--abbrev-ref", "HEAD"],
+                             capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        return ""
+    if out in ("", "HEAD", "main", "master", "develop"):
+        return ""
+    out = re.sub(r"^(feat|fix|chore|refactor|docs|test|claude|codex|wt)[/-]", "", out)
+    return re.sub(r"[-_/]+", " ", out).strip()
+
+
+def candidates(it, max_len):
+    """Plausible tab labels built from what's already on the pane."""
+    out = []
+
+    def add(label):
+        label = re.sub(r"\s+", " ", label).strip(" -:/.")
+        if label and len(label) <= max_len and label.lower() not in (c.lower() for c in out):
+            out.append(label)
+
+    # The previous name comes first, so a decision model can keep it stable.
+    add(it.get("old_task", ""))
+    title = it["title"]
+    # A shell prompt or a path is not a description; a slash command is.
+    generic = (not title or "@" in title or title == it["cwd"]
+               or re.match(r"^~|^/\S*/", title) is not None)
+    title = title.lstrip("/")
+    if not generic:
+        words = title.split()
+        add(title)
+        core = [w for w in words if w.lower() not in FILLER]
+        def trim(ws):  # no dangling "in", "for", "&" at either end
+            while ws and ws[-1].lower() in FILLER:
+                ws = ws[:-1]
+            while ws and ws[0].lower() in FILLER:
+                ws = ws[1:]
+            return " ".join(ws)
+        for n in (1, 2, 3):
+            add(trim(words[:n]))
+            add(trim(core[:n]))
+            add(trim(core[-n:]))
+    add(it.get("branch", ""))
+    add(os.path.basename(it["cwd"].rstrip("/")))
+    if not out:
+        add(it["label"])
+    return out
+
+
+PLUGIN_ID = "makerdock.herdr-retab"
+# Written by early versions; still read so an existing key keeps working.
+LEGACY_KEY_FILE = os.path.expanduser("~/.config/herdr-retab/subq_api_key")
+
+
+def config_dir():
+    """The plugin's config dir (herdr's convention for user config like .env)."""
+    return os.environ.get("HERDR_PLUGIN_CONFIG_DIR") or os.path.expanduser(
+        f"~/.config/herdr/plugins/config/{PLUGIN_ID}")
+
+
+def state_dir():
+    path = os.environ.get("HERDR_PLUGIN_STATE_DIR") or os.path.expanduser(
+        "~/.local/state/herdr-retab")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def env_file():
+    return os.path.join(config_dir(), ".env")
+
+
+def read_env_file():
+    out = {}
+    try:
+        with open(env_file()) as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and not k.startswith("#"):
+                    out[k.strip().removeprefix("export ").strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return out
+
+
+def subq_key():
+    """SUBQ_API_KEY from the environment, the plugin's .env, or the legacy file."""
+    key = os.environ.get("SUBQ_API_KEY", "").strip() or read_env_file().get("SUBQ_API_KEY", "")
+    if not key and os.path.exists(LEGACY_KEY_FILE):
+        with open(LEGACY_KEY_FILE) as f:
+            key = f.read().strip()
+    return key
+
+
+def prompt_for_key_once():
+    """No key yet: open the plugin's key popup, once per install. Herdr has no
+    setup step that can prompt, so the first startup or event does it."""
+    if subq_key():
+        return
+    flag = os.path.join(state_dir(), "asked-for-key")
+    if os.path.exists(flag):
+        return
+    open(flag, "w").close()
+    try:
+        herdr("plugin", "pane", "open", "--plugin", PLUGIN_ID, "--entrypoint", "set-key",
+              "--placement", "overlay", "--focus")
+    except Exception as e:
+        print(f"could not open the key prompt: {e}")
+
+
+def snap_request(key, state, questions):
+    import urllib.request
+    body = json.dumps({"model": os.environ.get("SUBQ_SNAP_MODEL", "subq-snap-latest"),
+                       "state": state, "questions": questions}).encode()
+    req = urllib.request.Request(
+        "https://api.subq.ai/v1/systemone", data=body,
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+
+def set_key():
+    """Prompt for the SubQ key without echoing it, check it works, save it 0600."""
+    import getpass
+    import urllib.error
+    print("herdr-retab names your tabs with SubQ Snap, a fast decision model.")
+    print("Paste your SubQ API key (from https://subq.ai). Input is hidden.")
+    print("Leave it empty to skip; tabs are then named with Codex or Claude if installed.")
+    key = getpass.getpass("SUBQ_API_KEY: ").strip()
+    if not key:
+        print("No key entered; nothing saved. Set it later from the plugin menu, or "
+              "run: herdr-retab --set-key")
+        if os.environ.get("HERDR_PLUGIN_ID"):
+            input("Press Enter to close.")
+        return
+    print("Checking the key with a test decision…")
+    t0 = time.monotonic()
+    try:
+        res = snap_request(key, {"tab": "editing the referral page"}, {"q": {
+            "type": "choice", "instructions": "Which label fits the tab?",
+            "criteria": {"Refer Page": None, "Billing": None}}})
+        print(f"  OK in {time.monotonic() - t0:.2f}s: picked "
+              f"{res['answers']['q'].get('choice')!r}")
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:300]
+        if e.code in (401, 403):
+            sys.exit(f"  The key was rejected ({e.code}): {detail}\nNothing saved.")
+        print(f"  The API answered {e.code}: {detail}\n  Saving the key anyway.")
+    except Exception as e:
+        print(f"  Could not reach SubQ ({e}). Saving the key anyway.")
+    # Keep any other settings already in the .env; replace only the key line.
+    path = env_file()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    try:
+        with open(path) as f:
+            lines = [l for l in f.read().splitlines()
+                     if not re.match(r"^\s*(export\s+)?SUBQ_API_KEY\s*=", l)]
+    except OSError:
+        lines = []
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("\n".join(lines + [f"SUBQ_API_KEY={key}"]) + "\n")
+    os.chmod(path, 0o600)
+    print(f"Saved to {path} (only you can read it). Tabs are now named with SubQ Snap.")
+    if os.environ.get("HERDR_PLUGIN_ID"):
+        input("Press Enter to close.")
+
+
+def ask_snap(items, max_len):
+    """SubQ Snap decision model: one call, one `choice` question per tab.
+
+    Snap never writes text; it picks the best label from candidates built
+    from each pane's title, branch and folder.
+    """
+    key = subq_key()
+    if not key:
+        raise RuntimeError("No SubQ key: run herdr-retab --set-key.")
+    state, questions, opts = {}, {}, {}
+    for i, it in enumerate(items):
+        qname = f"tab_{i}"
+        cands = candidates(it, max_len)
+        opts[qname] = cands
+        if len(cands) < 2:  # Snap needs 2+ options; nothing to decide
+            continue
+        state[qname] = {"previous_task_name": it["old_task"], "previous_status": it["old_status"],
+                        "current_status": it["status"], "terminal_title": it["title"],
+                        "cwd": it["cwd"], "agent": it["agent"],
+                        "latest_output": it["snapshot"][-3000:]}
+        questions[qname] = {
+            "type": "choice",
+            "instructions": f"Which label best names what the session in state.{qname} "
+                            "is working on now? If the latest output is still the same work "
+                            "as previous_task_name, choose previous_task_name. Prefer short, "
+                            "specific task names over folder names.",
+            "criteria": {c: None for c in cands},
+        }
+    answers = snap_request(key, state, questions)["answers"] if questions else {}
+    result = {}
+    for i, it in enumerate(items):
+        q = f"tab_{i}"
+        if len(opts[q]) == 1:
+            result[it["tab_id"]] = opts[q][0]
+        elif q in answers and answers[q].get("choice"):
+            result[it["tab_id"]] = answers[q]["choice"]
+    return result
+
+
+def ask_model(prompt, model):
+    # "ollama:<name>" runs locally, e.g. ollama:qwen3:4b
+    if model.startswith("ollama:"):
+        return ask_ollama(prompt, model[len("ollama:"):])
+    # "codex" or "codex:<model>" uses the ChatGPT subscription via the Codex CLI
+    if model == "codex" or model.startswith("codex:"):
+        return ask_codex(prompt, model[len("codex:"):] if ":" in model else None)
+    # Run from an empty dir so no project CLAUDE.md is pulled in; no tools needed.
+    with tempfile.TemporaryDirectory() as cwd:
+        proc = subprocess.run(
+            ["claude", "-p", "--model", model, "--tools", "",
+             "--no-session-persistence", "--output-format", "text"],
+            input=prompt, capture_output=True, text=True, cwd=cwd, timeout=180,
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(f"model call failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    out = proc.stdout.strip()
+    match = re.search(r"\{.*\}", out, re.S)
+    if not match:
+        raise RuntimeError(f"model returned no JSON:\n{out}")
+    return json.loads(match.group(0))
+
+
+def title_case(label):
+    """Capitalise all-lowercase words; leave PDF, OpenRouter, iOS alone."""
+    return " ".join(w[:1].upper() + w[1:] if w.islower() else w for w in label.split())
+
+
+def clean_label(label, max_len):
+    label = re.sub(r"\s+", " ", str(label)).strip().strip("\"'`.")
+    label = title_case(label)
+    return label[:max_len].rstrip()
+
+
+def owned(label):
+    """True for labels this tool wrote, and for herdr's default tab numbers."""
+    return not label.strip() or label.strip().isdigit() or bool(SEP_RE.match(label))
+
+
+def event_tab():
+    """Tab id for a plugin hook: from the event payload, else the hook's context."""
+    raw = os.environ.get("HERDR_PLUGIN_EVENT_JSON") or "{}"
+    try:
+        ev = json.loads(raw)
+    except ValueError:
+        ev = {}
+    data = ev.get("data", ev) if isinstance(ev, dict) else {}
+    tab_id = data.get("tab_id") or (data.get("tab") or {}).get("tab_id")
+    pane_id = data.get("pane_id") or (data.get("pane") or {}).get("pane_id")
+    if not tab_id and pane_id:
+        try:
+            tab_id = herdr("pane", "get", pane_id)["pane"]["tab_id"]
+        except Exception:
+            pass
+    return tab_id or os.environ.get("HERDR_TAB_ID")
+
+
+def run_hook():
+    """One tab, triggered by a herdr event. Flips the status emoji at once, then
+    lets the model re-check the task name. At most one run per tab at a time:
+    events that arrive meanwhile set a dirty flag, and the running hook loops
+    once more instead of starting a second copy."""
+    import fcntl
+    tab_id = event_tab()
+    if not tab_id:
+        print("no tab in event; nothing to do")
+        return
+    prompt_for_key_once()
+    state = state_dir()
+    safe = re.sub(r"[^\w-]", "_", tab_id)
+    dirty, lock_path = os.path.join(state, f"{safe}.dirty"), os.path.join(state, f"{safe}.lock")
+    open(dirty, "w").close()
+    print(f"{os.environ.get('HERDR_PLUGIN_EVENT', 'manual')} -> {tab_id}")
+    while os.path.exists(dirty):
+        with open(lock_path, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # the running hook will see the dirty flag and rerun
+            while os.path.exists(dirty):
+                os.remove(dirty)
+                for argv in ([tab_id, "--status-only"], [tab_id]):
+                    try:
+                        main(argv)
+                    except SystemExit as e:  # e.g. tab closed meanwhile
+                        if e.code not in (None, 0):
+                            print(e.code)
+                        break
+                    except Exception as e:
+                        print(f"error: {e}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Auto-name herdr tabs from their primary pane.")
+    ap.add_argument("-w", "--workspace", default=os.environ.get("HERDR_WORKSPACE_ID"),
+                    help="workspace id (default: the one this shell is in)")
+    ap.add_argument("tabs", nargs="*", metavar="TAB_ID",
+                    help="only rename these tab ids, e.g. w1:t4 (default: every tab)")
+    ap.add_argument("--tab", action="append", default=[], help="same as TAB_ID (repeatable)")
+    ap.add_argument("-n", "--dry-run", action="store_true", help="print names, don't rename")
+    ap.add_argument("--model", default=os.environ.get("HERDR_RETAB_MODEL", "snap"),
+        help="snap (default: SubQ decision model, fastest) | codex | haiku | sonnet | "
+             "ollama:<model> | heuristic (no model)")
+    ap.add_argument("--lines", type=int, default=60, help="output lines read per pane")
+    ap.add_argument("--max-len", type=int, default=16, help="max task-name length")
+    ap.add_argument("--style", choices=("emoji", "words"),
+                    default=os.environ.get("HERDR_RETAB_STYLE", "emoji"),
+                    help="status marker: emoji (✅ Refer Page) or words (done: Refer Page)")
+    ap.add_argument("--status-only", action="store_true",
+                    help="only refresh the status prefix; keep task names, no model call")
+    ap.add_argument("--set-key", action="store_true",
+                    help="enter the SubQ API key (hidden), test it and save it")
+    ap.add_argument("--all", action="store_true",
+                    help="every workspace in this herdr session, one model call each")
+    ap.add_argument("--force", action="store_true",
+                    help="also rename tabs whose names were set by hand or another tool")
+    ap.add_argument("--startup", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--hook", action="store_true",
+                    help="plugin mode: update the tab named by the herdr event")
+    args = ap.parse_args(argv)
+    if args.startup:
+        return prompt_for_key_once()
+    if args.hook:
+        return run_hook()
+    if args.all:
+        rest = [a for a in (argv if argv is not None else sys.argv[1:]) if a != "--all"]
+        for ws in herdr("workspace", "list")["workspaces"]:
+            print(f"\n== {ws['workspace_id']}  {ws.get('label', '')}")
+            try:
+                main(rest + ["--workspace", ws["workspace_id"]])
+            except SystemExit as e:
+                if e.code not in (None, 0):
+                    print(f"  {e.code}")
+        return
+    if args.set_key:
+        return set_key()
+    args.tab = args.tabs + args.tab
+    # A tab id carries its workspace ("w1:t4" -> "w1"), so targeting a tab
+    # works from any workspace, or from outside herdr.
+    if args.tab:
+        spaces = {t.split(":", 1)[0] for t in args.tab}
+        if len(spaces) > 1:
+            sys.exit("Give tab ids from one workspace at a time.")
+        args.workspace = spaces.pop()
+
+    if os.environ.get("HERDR_ENV") != "1" and not args.workspace:
+        sys.exit("Not inside herdr and no --workspace given.")
+    if not args.workspace:
+        sys.exit("Could not tell which workspace you are in; pass --workspace.")
+
+    tabs = herdr("tab", "list", "--workspace", args.workspace)["tabs"]
+    if args.tab:
+        missing = set(args.tab) - {t["tab_id"] for t in tabs}
+        if missing:
+            sys.exit(f"No such tab in {args.workspace}: {', '.join(sorted(missing))}")
+        tabs = [t for t in tabs if t["tab_id"] in args.tab]
+    if not args.force:
+        # Only touch tabs this tool named, or herdr's default numbers. Names set
+        # by hand or by other tools ("[done 2/2] PR #606") are left alone.
+        for t in [t for t in tabs if not owned(t["label"])]:
+            print(f"  {t['tab_id']:<10} {t['label']!r:<26} named elsewhere, left alone")
+        tabs = [t for t in tabs if owned(t["label"])]
+    panes = herdr("pane", "list", "--workspace", args.workspace)["panes"]
+
+    def collect(tab):
+        tab_panes = [p for p in panes if p["tab_id"] == tab["tab_id"]]
+        pane = primary_pane(tab["tab_id"], tab_panes)
+        if not pane:
+            return None
+        title = TITLE_PREFIX_RE.sub("", pane.get("terminal_title_stripped")
+                                    or pane.get("terminal_title") or "")
+        m = SEP_RE.match(tab["label"])
+        status = pane_status(pane)
+        cwd = pane.get("foreground_cwd") or pane.get("cwd", "")
+        snapshot = pane_snapshot(pane, args.lines)
+        if status in PR_OVERRIDES:
+            status = pr_status(cwd, snapshot) or status
+        base = {
+            "tab_id": tab["tab_id"], "number": tab["number"], "label": tab["label"],
+            "pane_id": pane["pane_id"], "status": status,
+            "old_status": status_of(m),
+            "old_task": split_label(tab["label"]),
+        }
+        if args.status_only:
+            return base
+        return {**base,
+            "agent": pane.get("agent"),
+            "command": "" if pane.get("agent") else foreground_command(pane),
+            "title": title, "cwd": cwd, "snapshot": snapshot, "branch": git_branch(cwd),
+        }
+
+    # Read all panes in parallel; herdr pane reads are independent.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        items = [it for it in pool.map(collect, tabs) if it]
+
+    if not items:
+        sys.exit("No tabs to rename.")
+
+    t0 = time.monotonic()
+    if args.status_only:
+        # Keep each task name, only the status prefix moves; tabs never named are skipped.
+        names = {it["tab_id"]: it["old_task"] for it in items if it["old_task"]}
+    else:
+        print(f"Workspace {args.workspace}: asking {args.model} to name {len(items)} tab(s)…",
+              file=sys.stderr)
+        if args.model == "snap" and not subq_key():
+            # Snap is the default, but it needs a key; don't leave tabs unnamed.
+            args.model = ("codex" if shutil.which("codex") else
+                          "haiku" if shutil.which("claude") else "heuristic")
+            print(f"  No SubQ key, so snap can't run; using {args.model}. "
+                  "Run: herdr-retab --set-key", file=sys.stderr)
+        if args.model == "heuristic":
+            # No model at all: keep the old name, else the best on-screen candidate.
+            names = {it["tab_id"]: candidates(it, args.max_len)[0] for it in items}
+        elif args.model == "snap":
+            names = ask_snap(items, args.max_len)
+        else:
+            names = ask_model(build_prompt(items, args.max_len), args.model)
+        print(f"  model answered in {time.monotonic() - t0:.1f}s", file=sys.stderr)
+
+    for it in items:
+        task = split_label(clean_label(names.get(it["tab_id"], ""), args.max_len))
+        new = render(it["status"], task, args.style) if task else ""
+        if not new:
+            print(f"  {it['tab_id']:<10} {it['label']!r:<26} (no suggestion, skipped)")
+            continue
+        if new == it["label"]:
+            print(f"  {it['tab_id']:<10} {it['label']!r:<26} unchanged")
+            continue
+        if not args.dry_run:
+            herdr("tab", "rename", it["tab_id"], new)
+        arrow = "→ (dry run)" if args.dry_run else "→"
+        print(f"  {it['tab_id']:<10} {it['label']!r:<26} {arrow} {new!r}  [{it['pane_id']}]")
+
+
+if __name__ == "__main__":
+    main()
