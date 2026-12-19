@@ -46,9 +46,15 @@ cat "$(herdr plugin config-dir makerdock.herdr-retab)/.env"   # SUBQ_API_KEY=...
 ```
 
 You can skip the prompt and set the key later, either from the plugin menu
-(**Retab: set SubQ API key**) or by writing that `.env` file yourself. Without a
-key, tabs are named with the Codex CLI or Claude Code if one is installed, and
-otherwise from the agent's own terminal title.
+(**Retab: set SubQ API key**) or by writing that `.env` file yourself.
+
+**Without a key it still works.** Status emoji are unaffected, and task names
+come from each agent's own terminal title, with no model call, so it's
+instant and free. If the prompt can't open (for example, no Herdr window is
+attached yet), you get a notification instead, once. If SubQ rejects the key
+or can't be reached, tabs fall back to the same title-based names, and a
+rejected key is reported once. When you run the CLI by hand without a key, it
+uses the Codex CLI or Claude Code if one is installed.
 
 ## Requirements
 

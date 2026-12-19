@@ -390,12 +390,33 @@ def prompt_for_key_once():
     flag = os.path.join(state_dir(), "asked-for-key")
     if os.path.exists(flag):
         return
-    open(flag, "w").close()
+    # Mark it asked only once the user has actually been told, so a startup
+    # with no screen attached yet doesn't use up the one ask.
     try:
         herdr("plugin", "pane", "open", "--plugin", PLUGIN_ID, "--entrypoint", "set-key",
               "--placement", "overlay", "--focus")
     except Exception as e:
-        print(f"could not open the key prompt: {e}")
+        print(f"could not open the key prompt ({e}); notifying instead")
+        if not notify("Tab Auto-Rename: add a SubQ key",
+                      "Plugin menu → Retab: set SubQ API key. Until then tabs are "
+                      "named from each agent's own title."):
+            return
+    open(flag, "w").close()
+
+
+def notify(title, body):
+    try:
+        herdr("notification", "show", title, "--body", body)
+        return True
+    except Exception as e:
+        print(f"could not notify: {e}")
+        return False
+
+
+def notify_once(name, title, body):
+    flag = os.path.join(state_dir(), name)
+    if not os.path.exists(flag) and notify(title, body):
+        open(flag, "w").close()
 
 
 def snap_request(key, state, questions):
@@ -405,7 +426,7 @@ def snap_request(key, state, questions):
     req = urllib.request.Request(
         "https://api.subq.ai/v1/systemone", data=body,
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=10) as resp:
         return json.loads(resp.read())
 
 
@@ -413,16 +434,28 @@ def set_key():
     """Prompt for the SubQ key without echoing it, check it works, save it 0600."""
     import getpass
     import urllib.error
+    in_popup = bool(os.environ.get("HERDR_PLUGIN_ID"))
+
+    def done(msg=""):
+        if msg:
+            print(msg)
+        if in_popup:
+            try:
+                input("Press Enter to close.")
+            except (EOFError, KeyboardInterrupt):
+                pass
     print("herdr-retab names your tabs with SubQ Snap, a fast decision model.")
     print("Paste your SubQ API key (from https://subq.ai). Input is hidden.")
     print("Leave it empty to skip; tabs are then named with Codex or Claude if installed.")
-    key = getpass.getpass("SUBQ_API_KEY: ").strip()
+    try:
+        key = getpass.getpass("SUBQ_API_KEY: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        key = ""
+        print()
     if not key:
-        print("No key entered; nothing saved. Set it later from the plugin menu, or "
-              "run: herdr-retab --set-key")
-        if os.environ.get("HERDR_PLUGIN_ID"):
-            input("Press Enter to close.")
-        return
+        return done("No key entered; nothing saved. Tabs are still named, from each "
+                    "agent's own title. Add a key any time from the plugin menu "
+                    "(Retab: set SubQ API key).")
     print("Checking the key with a test decision…")
     t0 = time.monotonic()
     try:
@@ -434,7 +467,8 @@ def set_key():
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
         if e.code in (401, 403):
-            sys.exit(f"  The key was rejected ({e.code}): {detail}\nNothing saved.")
+            return done(f"  The key was rejected ({e.code}): {detail}\nNothing saved; "
+                        "try again from the plugin menu.")
         print(f"  The API answered {e.code}: {detail}\n  Saving the key anyway.")
     except Exception as e:
         print(f"  Could not reach SubQ ({e}). Saving the key anyway.")
@@ -451,9 +485,12 @@ def set_key():
     with os.fdopen(fd, "w") as f:
         f.write("\n".join(lines + [f"SUBQ_API_KEY={key}"]) + "\n")
     os.chmod(path, 0o600)
-    print(f"Saved to {path} (only you can read it). Tabs are now named with SubQ Snap.")
-    if os.environ.get("HERDR_PLUGIN_ID"):
-        input("Press Enter to close.")
+    # A fresh key clears any "key rejected" notice, so a future failure is reported.
+    try:
+        os.remove(os.path.join(state_dir(), "told-key-rejected"))
+    except OSError:
+        pass
+    done(f"Saved to {path} (only you can read it). Tabs are now named with SubQ Snap.")
 
 
 def ask_snap(items, max_len):
@@ -576,7 +613,10 @@ def run_hook():
                 return  # the running hook will see the dirty flag and rerun
             while os.path.exists(dirty):
                 os.remove(dirty)
-                for argv in ([tab_id, "--status-only"], [tab_id]):
+                # Without a key, hooks never call Codex or Claude: that would be
+                # slow and spend the user's quota on every state change.
+                full = [tab_id] if subq_key() else [tab_id, "--model", "heuristic"]
+                for argv in ([tab_id, "--status-only"], full):
                     try:
                         main(argv)
                     except SystemExit as e:  # e.g. tab closed meanwhile
@@ -707,13 +747,26 @@ def main(argv=None):
                           "haiku" if shutil.which("claude") else "heuristic")
             print(f"  No SubQ key, so snap can't run; using {args.model}. "
                   "Run: herdr-retab --set-key", file=sys.stderr)
+        heuristic = {it["tab_id"]: candidates(it, args.max_len)[0] for it in items}
         if args.model == "heuristic":
             # No model at all: keep the old name, else the best on-screen candidate.
-            names = {it["tab_id"]: candidates(it, args.max_len)[0] for it in items}
-        elif args.model == "snap":
-            names = ask_snap(items, args.max_len)
+            names = heuristic
         else:
-            names = ask_model(build_prompt(items, args.max_len), args.model)
+            # Any model failure (bad key, network, rate limit, CLI not signed in)
+            # falls back to the heuristic rather than leaving tabs unnamed.
+            try:
+                if args.model == "snap":
+                    names = ask_snap(items, args.max_len)
+                else:
+                    names = ask_model(build_prompt(items, args.max_len), args.model)
+            except Exception as e:
+                print(f"  {args.model} failed ({str(e)[:200]}); using the heuristic",
+                      file=sys.stderr)
+                if args.model == "snap" and ("401" in str(e) or "403" in str(e)):
+                    notify_once("told-key-rejected", "Tab Auto-Rename: SubQ key rejected",
+                                "Set a new one from the plugin menu → Retab: set SubQ "
+                                "API key. Tabs are named from agent titles until then.")
+                names = heuristic
         print(f"  model answered in {time.monotonic() - t0:.1f}s", file=sys.stderr)
 
     for it in items:
